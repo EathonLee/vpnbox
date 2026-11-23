@@ -96,6 +96,8 @@ Double-click the PC named `localhost:13389`. Click Continue on the certificate w
 
 ## Quick checks
 
+`./vpn.py up` runs all of these before printing `Ready`. If it prints `Not ready: F5 ACL denies ...`, check `PC_HOST` in `.env` first.
+
 | Where | Command | Good result |
 |---|---|---|
 | VM | `ip addr show tun0` | An `inet` line, with `UP,LOWER_UP` in the flags |
