@@ -1,6 +1,6 @@
-# F5 VPN in a Lima VM - runbook
+# vpnbox - F5 VPN in a Lima VM
 
-Daily commands for connecting to the office PC with the VPN running inside a Lima VM instead of on the Mac.
+Daily commands for connecting to the office PC with the VPN boxed inside a Lima VM instead of running on the Mac.
 
 Private. Check company policy before using this.
 
@@ -96,7 +96,7 @@ Double-click the PC named `localhost:13389`. Click Continue on the certificate w
 
 ## Quick checks
 
-`./vpn.py up` runs all of these before printing `Ready`. If it prints `Not ready: F5 ACL denies ...`, check `PC_HOST` in `.env` first.
+`./vpnbox.py up` runs all of these before printing `Ready`. If it prints `Not ready: F5 ACL denies ...`, check `PC_HOST` in `.env` first.
 
 | Where | Command | Good result |
 |---|---|---|

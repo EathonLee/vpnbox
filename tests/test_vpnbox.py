@@ -1,6 +1,6 @@
 """Tests cross the same seams the callers do: ready() takes a fake run and a fake tunnel."""
 
-import vpn
+import vpnbox as vpn
 
 TUN0_UP = "3: tun0    inet 10.19.167.99/32 scope global tun0"
 ENV = {"PC_HOST": "172.22.35.9"}

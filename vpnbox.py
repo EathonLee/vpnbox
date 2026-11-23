@@ -5,8 +5,8 @@
 # ///
 """Connect to the office PC through the VPN in the Lima VM.
 
-./vpn.py up      log in (you type the OTP), connect the VPN, open the tunnel
-./vpn.py down    close the tunnel, disconnect the VPN
+./vpnbox.py up      log in (you type the OTP), connect the VPN, open the tunnel
+./vpnbox.py down    close the tunnel, disconnect the VPN
 """
 
 import subprocess
