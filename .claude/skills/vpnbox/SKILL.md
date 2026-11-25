@@ -9,10 +9,11 @@ Terms are in `CONTEXT.md`. Real host names and addresses live only in `.env`: wr
 
 ## Connect
 
-Run in the background; it ends with `Ready: localhost:13389` or `Not ready: <reason>`.
+Launcher result, from before you read this: !`.claude/skills/vpnbox/start.sh $ARGUMENTS`
 
-- **Digits given** (`/vpnbox 123456`, or a code in the message): they are the OTP. Run `./vpnbox.py up 123456` at once, before anything else: the code expires quickly.
-- **No digits**: run `./vpnbox.py up` and tell the user to type the OTP in the Chrome window it opens.
+- **`STARTED`**: `up` is already running with the OTP. Do not run it again. Run `.claude/skills/vpnbox/start.sh wait` and report its last line: `Ready: localhost:13389` or `Not ready: <reason>`.
+- **`NOT STARTED`, and the user wants to connect**: run `./vpnbox.py up` in the background and tell the user to type the OTP in the Chrome window it opens.
+- **An OTP typed in a plain message**: invoke this skill with the digits as its arguments, so the launcher uses them at once.
 
 A rejected login leaves the Chrome window waiting with no timeout. Tell the user to type a fresh OTP there; a second automatic attempt risks locking the account.
 
