@@ -7,3 +7,4 @@
 | **Ready** | The whole path works: VPN up, the VM can reach `PC_HOST:3389`, and the tunnel is listening on the Mac. Checked by `ready()`, which returns a **Verdict**. |
 | **Verdict** | `ok` plus a one-line `reason` naming which part of the path failed. |
 | **ACL denial** | The F5 gateway refusing a destination. Seen as instant `Connection refused` from the VM and an HTTP 302 to `my.acl.php3`. Means a wrong `PC_HOST` or a policy problem, not a down PC. |
+| **Check** | One row of `doctor`: a part of the path, a status (`ok`, `info`, `SLOW`, `WARN`, `FAIL`) and a one-line detail. `doctor` only reports; the **Ready** verdict is its last row. |

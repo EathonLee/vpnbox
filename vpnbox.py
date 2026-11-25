@@ -6,15 +6,19 @@
 """Connect to the office PC through the VPN in the Lima VM.
 
 ./vpnbox.py up      log in (you type the OTP), connect the VPN, open the tunnel
+./vpnbox.py up OTP  the same, with the OTP filled in and submitted for you
 ./vpnbox.py down    close the tunnel, disconnect the VPN
+./vpnbox.py doctor  measure the whole path and report each part, changing nothing
 """
 
+import re
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 VM = "vpn"
@@ -53,28 +57,39 @@ def vpn_is_up() -> bool:
     return "inet " in vm("ip -4 -o addr show tun0")
 
 
-def fill_form(page, username: str, password: str) -> None:
-    """Fill everything except the OTP and put the cursor where typing continues."""
+def fill_form(page, username: str, password: str, otp: str = "") -> None:
+    """Fill what is known, then submit if nothing is missing, else put the cursor there."""
     page.locator("select", has_text=REASON).select_option(label=REASON)
     page.locator("select", has_text=AUTH_METHOD).select_option(label=AUTH_METHOD)
     user_field, password_field, otp_field = page.locator(TEXT_FIELDS).all()
     user_field.fill(username)
     password_field.fill(password)
-    (otp_field if password else password_field).focus()
+    otp_field.fill(otp)
+    if password and otp:
+        otp_field.press("Enter")
+    else:
+        (otp_field if password else password_field).focus()
 
 
-def login(env: dict) -> str:
+def login(env: dict, otp: str = "") -> str:
     """Log in with Chrome and return the MRHSession cookie."""
+    password = env.get("VPN_PASSWORD", "")
     with sync_playwright() as p:
         browser = p.chromium.launch(channel="chrome", headless=False)
         page = browser.new_page()
-        page.goto(f"https://{env['VPN_HOST']}/")
-        fill_form(page, env["VPN_USERNAME"], env.get("VPN_PASSWORD", ""))
-        print("Type the OTP in the Chrome window and press Enter.")
-        page.wait_for_url(
-            lambda url: "/vdesk/webtop" in url, wait_until="commit", timeout=0
-        )
-        cookies = {c["name"]: c["value"] for c in page.context.cookies()}
+        try:
+            page.goto(f"https://{env['VPN_HOST']}/")
+            fill_form(page, env["VPN_USERNAME"], password, otp)
+            if password and otp:
+                print("OTP submitted. If the page rejects it, type a new one there.")
+            else:
+                print("Finish the login in the Chrome window and press Enter.")
+            page.wait_for_url(
+                lambda url: "/vdesk/webtop" in url, wait_until="commit", timeout=0
+            )
+            cookies = {c["name"]: c["value"] for c in page.context.cookies()}
+        except PlaywrightError:
+            sys.exit("Login window was closed before the login finished: not connected")
     return cookies["MRHSession"]
 
 
@@ -185,17 +200,114 @@ def ready(env: dict, tunnel: Tunnel, run=None) -> Verdict:
     return Verdict(True)
 
 
-def up() -> None:
-    env = load_env()
-    status = subprocess.run(
+@dataclass
+class Check:
+    name: str
+    status: str  # ok, info, SLOW, WARN or FAIL
+    detail: str
+
+
+RTT = re.compile(r"= ([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+) ms")
+LOSS = re.compile(r"([\d.]+)% packet loss")
+IDLE = re.compile(r"Idle timeout is (\d+) minutes")
+
+
+def latency(name: str, ping_output: str, missing: str = "FAIL") -> Check:
+    """Turn the summary of `ping -q` (Linux or macOS) into a Check."""
+    rtt = RTT.search(ping_output)
+    if not rtt:
+        return Check(name, missing, "no ping reply")
+    low, avg, high, jitter = (round(float(x)) for x in rtt.groups())
+    loss = LOSS.search(ping_output)
+    lost = float(loss.group(1)) if loss else 0.0
+    return Check(
+        name,
+        "WARN" if lost else "ok",
+        f"{low}/{avg}/{high} ms min/avg/max, jitter {jitter} ms, {lost:g}% loss",
+    )
+
+
+def transport(log: str) -> Check:
+    """Say whether openconnect carries the VPN over UDP (DTLS) or fell back to TCP."""
+    name = "VPN transport"
+    if "DTLS disabled" in log or "using SSL instead" in log:
+        return Check(
+            name, "SLOW", "TLS over TCP, DTLS not established: RDP runs TCP-in-TCP"
+        )
+    if "Established DTLS" in log:
+        return Check(name, "ok", "DTLS over UDP")
+    return Check(name, "info", f"no transport line in {LOG_FILE}")
+
+
+def ping_from_mac(host: str) -> str:
+    return subprocess.run(
+        ["ping", "-c", "20", "-i", "0.2", "-q", host], capture_output=True, text=True
+    ).stdout
+
+
+def diagnose(env: dict, tunnel: Tunnel, run=None, ping=None) -> list[Check]:
+    """Measure each part of the path. Read-only: stops at the VPN row if the VPN is down."""
+    run, ping = run or vm, ping or ping_from_mac
+    # Baseline outside the tunnel: jitter here is the internet path, not the VM.
+    checks = [latency("Mac -> gateway", ping(env["VPN_HOST"]), missing="info")]
+    if "inet " not in run("ip -4 -o addr show tun0"):
+        return [*checks, Check("VPN", "FAIL", "no address on tun0")]
+    checks.append(
+        Check("VPN", "ok", f"tun0 up, MTU {run('cat /sys/class/net/tun0/mtu').strip()}")
+    )
+    log = run(f"sudo cat {LOG_FILE}")
+    checks.append(transport(log))
+    if idle := IDLE.search(log):
+        checks.append(
+            Check(
+                "Idle timeout",
+                "info",
+                f"gateway drops an idle session after {idle[1]} min",
+            )
+        )
+    checks.append(
+        latency("VM -> PC", run(f"ping -c 50 -i 0.2 -q {env['PC_HOST']} 2>&1"))
+    )
+    verdict = ready(env, tunnel, run)
+    checks.append(
+        Check(
+            "Path",
+            "ok" if verdict.ok else "FAIL",
+            verdict.reason
+            or f"PC:3389 reachable, tunnel listening on localhost:{tunnel.local_port}",
+        )
+    )
+    return checks
+
+
+def vm_status() -> str:
+    return subprocess.run(
         ["limactl", "list", VM, "--format", "{{.Status}}"],
         capture_output=True,
         text=True,
     ).stdout.strip()
-    if status != "Running":
+
+
+def doctor() -> None:
+    env = load_env()
+    if vm_status() != "Running":
+        sys.exit(f"VM {VM} is not running: ./vpnbox.py up")
+    checks = diagnose(env, Tunnel(LOCAL_PORT))
+    for check in checks:
+        detail = check.detail
+        for key in ("VPN_HOST", "PC_HOST"):  # keep real addresses out of the output
+            detail = detail.replace(env[key], f"<{key}>")
+        print(f"{check.name:<15} {check.status:<5} {detail}")
+    if any(check.status == "FAIL" for check in checks):
+        sys.exit(1)
+
+
+def up(otp: str = "") -> None:
+    env = load_env()
+    if vm_status() != "Running":
         subprocess.run(["limactl", "start", VM], check=True)
     if not vpn_is_up():
-        connect_vpn(env["VPN_HOST"], login(env))
+        connect_vpn(env["VPN_HOST"], login(env, otp))
     tunnel = Tunnel(LOCAL_PORT)
     tunnel.open(env["PC_HOST"])
     verdict = ready(env, tunnel)
@@ -212,7 +324,14 @@ def down() -> None:
 
 
 if __name__ == "__main__":
-    commands = {"up": up, "down": down}
-    if len(sys.argv) != 2 or sys.argv[1] not in commands:
-        sys.exit(__doc__)
-    commands[sys.argv[1]]()
+    match sys.argv[1:]:
+        case ["up"]:
+            up()
+        case ["up", otp] if otp.isdigit():
+            up(otp)
+        case ["down"]:
+            down()
+        case ["doctor"]:
+            doctor()
+        case _:
+            sys.exit(__doc__)

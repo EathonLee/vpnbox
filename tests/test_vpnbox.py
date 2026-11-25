@@ -113,3 +113,152 @@ def test_tunnel_refuses_to_kill_a_non_ssh_listener(monkeypatch):
         assert "python3" in str(e)
     else:
         raise AssertionError("close() must not kill a non-ssh listener")
+
+
+LINUX_PING = """50 packets transmitted, 50 received, 0% packet loss, time 9862ms
+rtt min/avg/max/mdev = 23.536/47.814/124.912/16.433 ms"""
+MAC_PING = """20 packets transmitted, 20 packets received, 0.0% packet loss
+round-trip min/avg/max/stddev = 28.030/43.198/61.577/10.450 ms"""
+TCP_LOG = """Idle timeout is 15 minutes
+Set up UDP failed; using SSL instead
+Configured as 10.19.167.99, with SSL connected and DTLS disabled"""
+DOCTOR_ENV = {**ENV, "VPN_HOST": "sslvpn.example"}
+
+
+def healthy(**overrides):
+    """Fake vm() for a working path. Specific keys go first: most commands name tun0."""
+    return runner(
+        {
+            "mtu": "1438\n",
+            "openconnect-vpn.log": TCP_LOG,
+            "ping": LINUX_PING,
+            "nc -zv": "succeeded!",
+            "tun0": TUN0_UP,
+            **overrides,
+        }
+    )
+
+
+def by_name(checks):
+    return {c.name: c for c in checks}
+
+
+def test_doctor_reports_every_part_of_a_working_path():
+    checks = by_name(
+        vpn.diagnose(DOCTOR_ENV, FakeTunnel(), healthy(), lambda host: MAC_PING)
+    )
+    assert list(checks) == [
+        "Mac -> gateway",
+        "VPN",
+        "VPN transport",
+        "Idle timeout",
+        "VM -> PC",
+        "Path",
+    ]
+    assert checks["Mac -> gateway"].detail.startswith("28/43/62 ms")
+    assert checks["VPN"].detail == "tun0 up, MTU 1438"
+    assert checks["VM -> PC"] == vpn.Check(
+        "VM -> PC", "ok", "24/48/125 ms min/avg/max, jitter 16 ms, 0% loss"
+    )
+    assert checks["Path"].status == "ok"
+
+
+def test_doctor_flags_tcp_fallback_as_slow_not_failed():
+    checks = by_name(
+        vpn.diagnose(DOCTOR_ENV, FakeTunnel(), healthy(), lambda host: MAC_PING)
+    )
+    assert checks["VPN transport"].status == "SLOW"
+    assert "15 min" in checks["Idle timeout"].detail
+
+
+def test_doctor_recognises_dtls():
+    assert vpn.transport("Established DTLS connection (using GnuTLS)").status == "ok"
+
+
+def test_doctor_stops_at_the_vpn_when_it_is_down():
+    run = runner({"tun0": ""})
+    checks = vpn.diagnose(DOCTOR_ENV, FakeTunnel(), run, lambda host: MAC_PING)
+    assert [c.name for c in checks] == ["Mac -> gateway", "VPN"]
+    assert checks[-1].status == "FAIL" and len(run.calls) == 1
+
+
+def test_doctor_warns_on_packet_loss():
+    lossy = LINUX_PING.replace("50 received, 0%", "47 received, 6%")
+    checks = by_name(
+        vpn.diagnose(
+            DOCTOR_ENV, FakeTunnel(), healthy(ping=lossy), lambda host: MAC_PING
+        )
+    )
+    assert (
+        checks["VM -> PC"].status == "WARN" and "6% loss" in checks["VM -> PC"].detail
+    )
+
+
+def test_doctor_tolerates_a_gateway_that_ignores_ping():
+    checks = by_name(vpn.diagnose(DOCTOR_ENV, FakeTunnel(), healthy(), lambda host: ""))
+    assert checks["Mac -> gateway"].status == "info"
+
+
+def test_doctor_carries_the_ready_verdict_as_the_path_row():
+    checks = by_name(
+        vpn.diagnose(
+            DOCTOR_ENV, FakeTunnel(listening=False), healthy(), lambda host: MAC_PING
+        )
+    )
+    assert (
+        checks["Path"].status == "FAIL" and "localhost:13389" in checks["Path"].detail
+    )
+
+
+class FakeField:
+    def __init__(self, log, name):
+        self.log, self.name = log, name
+
+    def fill(self, value):
+        self.log.append((self.name, "fill", value))
+
+    def focus(self):
+        self.log.append((self.name, "focus"))
+
+    def press(self, key):
+        self.log.append((self.name, "press", key))
+
+
+class FakeLoginPage:
+    """The login form as fill_form sees it: two selects and three text fields."""
+
+    def __init__(self):
+        self.log = []
+
+    def locator(self, selector, has_text=None):
+        page = self
+
+        class Located:
+            def select_option(self, label):
+                page.log.append(("select", label))
+
+            def all(self):
+                return [FakeField(page.log, n) for n in ("user", "password", "otp")]
+
+        return Located()
+
+
+def test_login_form_is_submitted_when_password_and_otp_are_known():
+    page = FakeLoginPage()
+    vpn.fill_form(page, "me", "secret", "123456")
+    assert ("otp", "fill", "123456") in page.log
+    assert page.log[-1] == ("otp", "press", "Enter")
+
+
+def test_login_form_waits_at_the_otp_when_none_is_given():
+    page = FakeLoginPage()
+    vpn.fill_form(page, "me", "secret")
+    assert page.log[-1] == ("otp", "focus")
+    assert not any(step[1] == "press" for step in page.log)
+
+
+def test_login_form_is_not_submitted_without_a_password():
+    page = FakeLoginPage()
+    vpn.fill_form(page, "me", "", "123456")
+    assert page.log[-1] == ("password", "focus")
+    assert not any(step[1] == "press" for step in page.log)
