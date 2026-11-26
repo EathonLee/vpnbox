@@ -98,6 +98,10 @@ Double-click the PC named `localhost:13389`. Click Continue on the certificate w
 
 `./vpnbox.py up` runs all of these before printing `Ready`. If it prints `Not ready: F5 ACL denies ...`, check `PC_HOST` in `.env` first.
 
+`./vpnbox.py up 123456` fills in the OTP and submits the login for you, so there is nothing to type in the Chrome window. It needs `VPN_PASSWORD` in `.env`; without it the window waits for the password. If the gateway rejects the code, the window stays open for a new one. If the VPN is already up but a 3-second probe of the PC times out, the session is treated as dead: `up` disconnects and logs in again with that code. Without a code it only reports this and leaves the VPN alone. A code that was already submitted once is never sent again, and only one `up` runs at a time.
+
+`./vpnbox.py doctor` measures the same path at any time and changes nothing: latency to the gateway and to the PC, whether the VPN runs over UDP or fell back to TCP, the gateway's idle timeout, and the checks below. Run it when the session is laggy or will not connect.
+
 | Where | Command | Good result |
 |---|---|---|
 | VM | `ip addr show tun0` | An `inet` line, with `UP,LOWER_UP` in the flags |
