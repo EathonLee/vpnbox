@@ -9,9 +9,12 @@ Terms are in `CONTEXT.md`. Real host names and addresses live only in `.env`: wr
 
 ## Connect
 
-Launcher result, from before you read this: !`.claude/skills/vpnbox/start.sh $ARGUMENTS`
+Launcher result, from before you read this: !`.claude/skills/vpnbox/start.sh '$ARGUMENTS'`
 
-- **`STARTED`**: `up` is already running with the OTP. Do not run it again. Run `.claude/skills/vpnbox/start.sh wait` and report its last line: `Ready: localhost:13389` or `Not ready: <reason>`.
+- **`STARTED`**: `up` ran with the OTP. Do not run it again. Report the last line, usually `Ready: localhost:13389` or `Not ready: <reason>`; any other last line is the failure, so report it as it is, with `<PC_HOST>` in place of any address that is still in it.
+- **Last line `STILL WAITING`**: first tell the user to look at the Chrome window, and to type a fresh OTP there if it shows a rejection. Then run `.claude/skills/vpnbox/start.sh wait` and report its last line.
+- **`ALREADY RUNNING`**, anywhere in the output: an earlier `up` is still going and this OTP was not used. Tell the user to type it in the Chrome window that is already open.
+- **"already submitted once"**: the same OTP came twice and was not sent again. Ask for a new one.
 - **`NOT STARTED`, and the user wants to connect**: run `./vpnbox.py up` in the background and tell the user to type the OTP in the Chrome window it opens.
 - **An OTP typed in a plain message**: invoke this skill with the digits as its arguments, so the launcher uses them at once.
 
@@ -28,6 +31,7 @@ Run `./vpnbox.py doctor`. It changes nothing. Report the rows and what they mean
 | Row | Reading |
 |---|---|
 | `VPN` or `Path` is `FAIL` | That part is down; `up` rebuilds it. A down VPN needs a new OTP. |
+| `VPN` is `ok` but `Path` timed out | The session may be dead behind a live `tun0`. `up` with a new OTP probes once (3 s), then logs in again by itself; without an OTP it only says so. Seen 2026-11-26, when the PC was on all along. If `up` says "another OTP will not help", the session is fresh and the PC itself is silent: stop asking for OTPs. |
 | `Path` says "F5 ACL denies" | Wrong `PC_HOST`, or the account's ACL changed. The PC is not off. |
 | `VPN transport` is `SLOW` | Expected here, see below. |
 | `VM -> PC` much worse than `Mac -> gateway` | The tunnel adds the trouble. If both are equally bad, it is the internet path. |

@@ -6,14 +6,18 @@
 """Connect to the office PC through the VPN in the Lima VM.
 
 ./vpnbox.py up      log in (you type the OTP), connect the VPN, open the tunnel
-./vpnbox.py up OTP  the same, with the OTP filled in and submitted for you
+./vpnbox.py up OTP  the same, with the OTP filled in and submitted for you;
+                    if the VPN is up but its session is dead, logs in again with the OTP
 ./vpnbox.py down    close the tunnel, disconnect the VPN
 ./vpnbox.py doctor  measure the whole path and report each part, changing nothing
 """
 
+import fcntl
+import hashlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +30,8 @@ SSH = ["ssh", "-F", str(Path.home() / f".lima/{VM}/ssh.config")]
 SSH_HOST = f"lima-{VM}"
 LOCAL_PORT = 13389
 LOG_FILE = "/var/log/openconnect-vpn.log"
+LOCK_FILE = Path(tempfile.gettempdir()) / "vpnbox-up.lock"
+SPENT_FILE = Path(tempfile.gettempdir()) / "vpnbox-spent-otp"
 
 REASON = "廠商程式開發/問題處理"
 AUTH_METHOD = "LocalDB"
@@ -51,10 +57,6 @@ def vm(command: str, stdin: str | None = None) -> str:
     return subprocess.run(
         [*SSH, SSH_HOST, command], input=stdin, capture_output=True, text=True
     ).stdout
-
-
-def vpn_is_up() -> bool:
-    return "inet " in vm("ip -4 -o addr show tun0")
 
 
 def fill_form(page, username: str, password: str, otp: str = "") -> None:
@@ -93,16 +95,61 @@ def login(env: dict, otp: str = "") -> str:
     return cookies["MRHSession"]
 
 
-def connect_vpn(host: str, cookie: str) -> None:
-    openconnect = (
-        f"openconnect --protocol=f5 --cookie-on-stdin --background https://{host}"
-    )
-    vm(f"sudo sh -c '{openconnect} >{LOG_FILE} 2>&1'", stdin=f"MRHSession={cookie}\n")
-    for _ in range(20):
-        if vpn_is_up():
-            return
-        time.sleep(1)
-    sys.exit("VPN did not come up:\n" + vm(f"sudo tail -n 20 {LOG_FILE}"))
+class Vpn:
+    """The openconnect session inside the VM. Up when tun0 has an address.
+
+    connect() covers the whole login, so the cookie never leaves this class. It also
+    remembers a submitted OTP: a one-time code sent twice is a failed login, and
+    failed logins lock the account.
+    """
+
+    def __init__(self, run=None, spent_file: Path = SPENT_FILE):
+        self.run = run or vm
+        self.spent_file = spent_file
+
+    def is_up(self) -> bool:
+        return "inet " in self.run("ip -4 -o addr show tun0")
+
+    def has_used(self, otp: str) -> bool:
+        return self.spent_file.exists() and self.spent_file.read_text() == _digest(otp)
+
+    def connect(self, env: dict, otp: str = "") -> None:
+        if otp and env.get("VPN_PASSWORD"):  # only then is the form submitted
+            self.spent_file.write_text(_digest(otp))
+        cookie = login(env, otp)
+        openconnect = (
+            "openconnect --protocol=f5 --cookie-on-stdin --background "
+            f"https://{env['VPN_HOST']}"
+        )
+        self.run(
+            f"sudo sh -c '{openconnect} >{LOG_FILE} 2>&1'",
+            stdin=f"MRHSession={cookie}\n",
+        )
+        for _ in range(20):
+            if self.is_up():
+                return
+            time.sleep(1)
+        sys.exit("VPN did not come up:\n" + self.run(f"sudo tail -n 20 {LOG_FILE}"))
+
+    def disconnect(self) -> None:
+        """Stop openconnect and wait until its process is gone, so a new login starts clean.
+
+        SIGINT logs the session off. SIGTERM and SIGKILL are for a process that hangs.
+        """
+        for sig in ("INT", "TERM", "KILL"):
+            self.run(f"sudo pkill -{sig} -x openconnect")
+            for _ in range(10):
+                # "gone" is positive proof: a failed ssh returns nothing, which is not "down".
+                if "gone" in self.run("pgrep -x openconnect >/dev/null || echo gone"):
+                    return
+                time.sleep(0.5)
+        sys.exit(
+            "VPN did not go down: could not confirm that openconnect stopped in the VM"
+        )
+
+
+def _digest(otp: str) -> str:
+    return hashlib.sha256(otp.encode()).hexdigest()
 
 
 class Tunnel:
@@ -151,7 +198,7 @@ class Tunnel:
 
     def open(self, target_host: str, target_port: int = 3389) -> None:
         self.close()
-        subprocess.run(
+        ssh = subprocess.run(
             [
                 *SSH,
                 "-o",
@@ -166,14 +213,17 @@ class Tunnel:
                 f"{self.local_port}:{target_host}:{target_port}",
                 SSH_HOST,
             ],
-            check=True,
         )
+        if ssh.returncode:
+            # Not check=True: its traceback would print the target host unmasked.
+            sys.exit(f"Tunnel did not open: ssh exited with {ssh.returncode}")
 
 
 @dataclass
 class Verdict:
     ok: bool
     reason: str = ""
+    timed_out: bool = False  # the VPN is up yet the PC gave no answer at all
 
 
 ACL_PAGE = "my.acl.php3"
@@ -185,7 +235,12 @@ def ready(env: dict, tunnel: Tunnel, run=None) -> Verdict:
     if "inet " not in run("ip -4 -o addr show tun0"):
         return Verdict(False, "VPN is down: no address on tun0")
     pc = env["PC_HOST"]
-    probe = run(f"nc -zv -w5 {pc} 3389 2>&1")
+    # 3 s, not longer: when this decides on a new login, a 30-second OTP is ticking.
+    probe = run(f"nc -zv -w3 {pc} 3389 2>&1")
+    unreachable = f"{pc}:3389 unreachable from the VM: {probe.strip()}"
+    if "timed out" in probe:
+        # An ACL denial is an instant refusal, so silence needs no second question.
+        return Verdict(False, unreachable, timed_out=True)
     if "succeeded" not in probe:
         redirect = run(f"curl -s -m 5 -o /dev/null -w '%{{redirect_url}}' http://{pc}/")
         if ACL_PAGE in redirect:
@@ -194,7 +249,7 @@ def ready(env: dict, tunnel: Tunnel, run=None) -> Verdict:
                 f"F5 ACL denies {pc}: check PC_HOST in .env, or ask IT "
                 f"which ACL this account gets",
             )
-        return Verdict(False, f"{pc}:3389 unreachable from the VM: {probe.strip()}")
+        return Verdict(False, unreachable)
     if not tunnel.is_open():
         return Verdict(False, f"nothing is listening on localhost:{tunnel.local_port}")
     return Verdict(True)
@@ -280,6 +335,16 @@ def diagnose(env: dict, tunnel: Tunnel, run=None, ping=None) -> list[Check]:
     return checks
 
 
+IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+
+
+def mask(env: dict, text: str) -> str:
+    """Keep real hosts out of what is printed: the names in .env, then any other address."""
+    for key in ("VPN_HOST", "PC_HOST"):
+        text = re.sub(re.escape(env[key]), f"<{key}>", text, flags=re.IGNORECASE)
+    return IPV4.sub("<IP>", text)
+
+
 def vm_status() -> str:
     return subprocess.run(
         ["limactl", "list", VM, "--format", "{{.Status}}"],
@@ -294,32 +359,93 @@ def doctor() -> None:
         sys.exit(f"VM {VM} is not running: ./vpnbox.py up")
     checks = diagnose(env, Tunnel(LOCAL_PORT))
     for check in checks:
-        detail = check.detail
-        for key in ("VPN_HOST", "PC_HOST"):  # keep real addresses out of the output
-            detail = detail.replace(env[key], f"<{key}>")
-        print(f"{check.name:<15} {check.status:<5} {detail}")
+        print(f"{check.name:<15} {check.status:<5} {mask(env, check.detail)}")
     if any(check.status == "FAIL" for check in checks):
         sys.exit(1)
 
 
+def hold_lock(path: Path = LOCK_FILE):
+    """Allow one `up` at a time; the lock lasts as long as the returned file stays open.
+
+    A second login beside one still waiting in Chrome risks a spent OTP and two VPNs.
+    """
+    lock = path.open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(
+            "ALREADY RUNNING: another `vpnbox.py up` has not finished, so nothing "
+            "was submitted. If its Chrome window is waiting, type the OTP there."
+        )
+    return lock
+
+
+def bring_up(env: dict, otp: str, vpn, tunnel, probe=None) -> None:
+    """Connect whatever is missing until the path is Ready, or exit naming what is not.
+
+    A stale session (see CONTEXT.md) is replaced only when an OTP was given. The OTP
+    lasts 30 seconds, so one short probe decides: giving an OTP while the VPN is up
+    already says the user thinks it is broken.
+    """
+    probe = probe or ready
+
+    def refuse_spent_otp() -> None:
+        if otp and vpn.has_used(otp):
+            sys.exit(
+                "Not connected: this OTP was already submitted once, and sending it "
+                "again would be a failed login. Send a new one."
+            )
+
+    fresh = not vpn.is_up()
+    if fresh:
+        refuse_spent_otp()
+        vpn.connect(env, otp)
+    tunnel.open(env["PC_HOST"])
+    verdict = probe(env, tunnel)
+    if not fresh and verdict.timed_out:
+        # A session can die while tun0 keeps its address; only a new login revives it.
+        if not otp:
+            sys.exit(
+                f"Not ready: {verdict.reason}\n"
+                "The VPN was already up, so its session may be dead: "
+                "./vpnbox.py up <OTP> logs in again"
+            )
+        refuse_spent_otp()
+        print("VPN was up but the PC does not answer: reconnecting with the OTP.")
+        tunnel.close()
+        vpn.disconnect()
+        vpn.connect(env, otp)
+        fresh = True
+        tunnel.open(env["PC_HOST"])
+        verdict = probe(env, tunnel)
+    if not verdict.ok:
+        hint = (
+            "\nThis is a fresh VPN session, so the PC itself is not answering: "
+            "another OTP will not help"
+            if fresh and verdict.timed_out
+            else ""
+        )
+        sys.exit(f"Not ready: {verdict.reason}{hint}")
+
+
 def up(otp: str = "") -> None:
     env = load_env()
-    if vm_status() != "Running":
-        subprocess.run(["limactl", "start", VM], check=True)
-    if not vpn_is_up():
-        connect_vpn(env["VPN_HOST"], login(env, otp))
-    tunnel = Tunnel(LOCAL_PORT)
-    tunnel.open(env["PC_HOST"])
-    verdict = ready(env, tunnel)
-    if not verdict.ok:
-        sys.exit(f"Not ready: {verdict.reason}")
+    try:
+        with hold_lock():
+            if vm_status() != "Running":
+                subprocess.run(["limactl", "start", VM], check=True)
+            bring_up(env, otp, Vpn(), Tunnel(LOCAL_PORT))
+    except SystemExit as stop:
+        # Failure text quotes nc and openconnect, which name the hosts.
+        sys.exit(mask(env, stop.code) if isinstance(stop.code, str) else stop.code)
     print(f"Ready: localhost:{LOCAL_PORT}")
     subprocess.run(["open", "-a", "Windows App"])
 
 
 def down() -> None:
     Tunnel(LOCAL_PORT).close()
-    vm("sudo pkill -INT -x openconnect")  # SIGINT also logs the session off
+    if vm_status() == "Running":
+        Vpn().disconnect()
     print("Disconnected")
 
 
