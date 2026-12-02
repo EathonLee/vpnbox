@@ -260,6 +260,42 @@ class FakeLoginPage:
         return Located()
 
 
+class FakeNoticePage:
+    """The gateway's 'Your OS is' page, or the login form straight away."""
+
+    def __init__(self, shows_notice):
+        self.shows_notice, self.log = shows_notice, []
+
+    def locator(self, selector, has_text=None):
+        page = self
+
+        class Located:
+            first = property(lambda self: self)
+
+            def wait_for(self):
+                page.log.append("wait")
+
+            def count(self):
+                return int(page.shows_notice)
+
+            def click(self):
+                page.log.append("click continue")
+
+        return Located()
+
+
+def test_the_os_notice_is_clicked_through():
+    page = FakeNoticePage(shows_notice=True)
+    vpn.pass_os_notice(page)
+    assert page.log == ["wait", "click continue"]
+
+
+def test_a_login_form_shown_at_once_is_left_alone():
+    page = FakeNoticePage(shows_notice=False)
+    vpn.pass_os_notice(page)
+    assert page.log == ["wait"]
+
+
 def test_login_form_is_submitted_when_password_and_otp_are_known():
     page = FakeLoginPage()
     vpn.fill_form(page, "me", "secret", "123456")

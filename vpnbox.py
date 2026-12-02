@@ -36,6 +36,7 @@ SPENT_FILE = Path(tempfile.gettempdir()) / "vpnbox-spent-otp"
 REASON = "廠商程式開發/問題處理"
 AUTH_METHOD = "LocalDB"
 TEXT_FIELDS = "input:visible:not([type=submit]):not([type=button])"
+CONTINUE_LINK = "a:has-text('Click here to continue')"
 
 
 def load_env() -> dict:
@@ -57,6 +58,14 @@ def vm(command: str, stdin: str | None = None) -> str:
     return subprocess.run(
         [*SSH, SSH_HOST, command], input=stdin, capture_output=True, text=True
     ).stdout
+
+
+def pass_os_notice(page) -> None:
+    """Click through the page that only says 'Your OS is: MacOS', when it comes first."""
+    page.locator(f"{CONTINUE_LINK}, {TEXT_FIELDS}").first.wait_for()
+    link = page.locator(CONTINUE_LINK)
+    if link.count():
+        link.click()
 
 
 def fill_form(page, username: str, password: str, otp: str = "") -> None:
@@ -81,6 +90,7 @@ def login(env: dict, otp: str = "") -> str:
         page = browser.new_page()
         try:
             page.goto(f"https://{env['VPN_HOST']}/")
+            pass_os_notice(page)
             fill_form(page, env["VPN_USERNAME"], password, otp)
             if password and otp:
                 print("OTP submitted. If the page rejects it, type a new one there.")
