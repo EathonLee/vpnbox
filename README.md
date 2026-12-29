@@ -40,6 +40,18 @@ cp .env.example .env
 | `PC_HOST` | IP address or host name of the office PC |
 | `VPN_USERNAME` | Your VPN login name |
 | `VPN_PASSWORD` | Optional. Leave empty to type the password in the login window each time |
+| `VPN_OTP_ITEM` | Optional. Name of the 1Password item that holds the VPN one-time password. See below |
+
+#### Let 1Password supply the OTP
+
+This works only if you have the QR code that set up the authenticator. A phone authenticator cannot hand its code to the Mac.
+
+1. In the 1Password app, edit an item, choose add more → one-time password, and scan that QR code. Check that it shows the same code as the phone. The scan reads the screen: keep the QR code visible beside 1Password, and allow 1Password under System Settings → Privacy & Security → Screen & System Audio Recording.
+2. `brew install 1password-cli`, then turn on Settings → Developer → Integrate with 1Password CLI.
+3. `op item get "<item name>" --otp` must print the code.
+4. Put the item name in `VPN_OTP_ITEM`. Set `VPN_PASSWORD` too, or the login window still waits for you to type the password.
+
+This keeps both login factors on one Mac. Check that your company allows it.
 
 ### 4. Add the PC in Windows App
 
@@ -58,7 +70,7 @@ Before the first connect, it stops at `VPN FAIL no address on tun0`. That is exp
 | Command | What it does |
 |---|---|
 | `./vpnbox.py up 123456` | Starts the VM, logs in with that OTP, connects the VPN, opens the tunnel, opens Windows App. Needs `VPN_PASSWORD` |
-| `./vpnbox.py up` | The same, but you type the password and OTP in the Chrome window it opens |
+| `./vpnbox.py up` | The same, but you type the password and OTP in the Chrome window it opens. With `VPN_OTP_ITEM` set, 1Password asks for Touch ID and supplies the OTP, but only when a login is needed |
 | `./vpnbox.py down` | Closes the tunnel and disconnects the VPN. Ends the remote session |
 | `./vpnbox.py doctor` | Measures each part of the path and changes nothing |
 
@@ -67,8 +79,9 @@ Before the first connect, it stops at `VPN FAIL no address on tun0`. That is exp
 ## When it does not connect
 
 - **The gateway rejects the OTP.** The Chrome window stays open. Type a new code there.
+- **`1Password gave no OTP`.** Run `op item get "<item name>" --otp` and fix what it reports. `up 123456` still works meanwhile.
 - **`Login window was closed before the login finished`.** Run `up` again with a new OTP. A code is never sent twice.
-- **The session died while you were away.** Run `up` with a new OTP. It notices the dead session and logs in again.
+- **The session died while you were away.** Run `up` with a new OTP, or plain `up` when `VPN_OTP_ITEM` is set. It notices the dead session and logs in again.
 - **`Not ready: F5 ACL denies ...`.** Check `PC_HOST` in `.env`. The PC is not off.
 - **Anything else, or lag.** Run `./vpnbox.py doctor` and read the row that is not `ok`.
 
