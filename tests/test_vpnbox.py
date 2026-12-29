@@ -354,7 +354,7 @@ class RecordingTunnel(FakeTunnel):
         self.steps.append("tunnel close")
 
 
-def bring_up(vpn_up: bool, verdicts: list, otp="123456", spent=""):
+def bring_up(vpn_up: bool, verdicts: list, otp="123456", spent="", fetch_otp=None):
     """Run bring_up() against fakes. Returns the steps taken and the exit text, if any."""
     steps = []
     verdicts = list(verdicts)
@@ -365,6 +365,7 @@ def bring_up(vpn_up: bool, verdicts: list, otp="123456", spent=""):
             FakeVpn(steps, vpn_up, spent),
             RecordingTunnel(steps),
             lambda env, tunnel: verdicts.pop(0),
+            fetch_otp,
         )
     except SystemExit as stop:
         return steps, str(stop)
@@ -398,6 +399,95 @@ def test_a_stale_session_is_named_and_left_alone_without_an_otp():
     steps, failure = bring_up(vpn_up=True, verdicts=[SILENT], otp="")
     assert steps == ["tunnel open"]
     assert "up <OTP> logs in again" in failure
+
+
+def fetched(code="777777"):
+    """Fake fetch_otp that records each time 1Password would be asked."""
+
+    def fetch(spent):
+        fetch.asked += 1
+        return code
+
+    fetch.asked = 0
+    return fetch
+
+
+def test_a_vpn_that_is_down_logs_in_with_a_fetched_otp():
+    fetch = fetched()
+    steps, failure = bring_up(vpn_up=False, verdicts=[READY], otp="", fetch_otp=fetch)
+    assert steps == ["login 777777", "tunnel open"] and failure is None
+
+
+def test_a_given_otp_is_used_instead_of_a_fetched_one():
+    fetch = fetched()
+    steps, _ = bring_up(vpn_up=False, verdicts=[READY], fetch_otp=fetch)
+    assert steps == ["login 123456", "tunnel open"] and fetch.asked == 0
+
+
+def test_a_working_vpn_never_asks_for_a_fetched_otp():
+    fetch = fetched()
+    steps, _ = bring_up(vpn_up=True, verdicts=[READY], otp="", fetch_otp=fetch)
+    assert steps == ["tunnel open"] and fetch.asked == 0
+
+
+def test_a_stale_session_is_replaced_with_a_fetched_otp():
+    fetch = fetched()
+    steps, failure = bring_up(
+        vpn_up=True, verdicts=[SILENT, READY], otp="", fetch_otp=fetch
+    )
+    assert failure is None and fetch.asked == 1
+    assert steps[1:] == ["tunnel close", "disconnect", "login 777777", "tunnel open"]
+
+
+def test_a_failed_fetch_leaves_the_session_alone():
+    def no_otp(spent):
+        raise SystemExit("Not connected: 1Password gave no OTP")
+
+    steps, failure = bring_up(vpn_up=True, verdicts=[SILENT], otp="", fetch_otp=no_otp)
+    assert steps == ["tunnel open"] and "1Password" in failure
+
+
+class FakeOp:
+    """Fake subprocess.run for `op`: answers with each queued code in turn."""
+
+    def __init__(self, *codes, returncode=0, stderr=""):
+        self.codes, self.returncode, self.stderr = list(codes), returncode, stderr
+        self.commands = []
+
+    def __call__(self, command, **kwargs):
+        self.commands.append(command)
+        return vpn.subprocess.CompletedProcess(
+            command, self.returncode, self.codes.pop(0) + "\n", self.stderr
+        )
+
+
+def test_the_otp_comes_from_the_named_1password_item():
+    op = FakeOp("246810")
+    assert vpn.otp_from_1password("Office VPN", run=op) == "246810"
+    assert op.commands == [["op", "item", "get", "Office VPN", "--otp"]]
+
+
+def test_a_spent_1password_code_is_waited_out():
+    naps = []
+    op = FakeOp("111111", "111111", "222222")
+    code = vpn.otp_from_1password(
+        "Office VPN", lambda otp: otp == "111111", op, naps.append
+    )
+    assert code == "222222" and len(naps) == 2
+
+
+def test_a_1password_error_is_reported_and_nothing_is_submitted():
+    op = FakeOp("", returncode=1, stderr='"Office VPN" isn\'t an item')
+    with pytest.raises(SystemExit, match="isn't an item"):
+        vpn.otp_from_1password("Office VPN", run=op)
+
+
+def test_a_missing_1password_cli_says_how_to_install_it():
+    def no_op(command, **kwargs):
+        raise FileNotFoundError("op")
+
+    with pytest.raises(SystemExit, match="brew install 1password-cli"):
+        vpn.otp_from_1password("Office VPN", run=no_op)
 
 
 def test_an_acl_denial_never_costs_the_session():
@@ -499,7 +589,7 @@ def test_only_one_up_runs_at_a_time(tmp_path):
 
 
 def test_up_keeps_real_hosts_out_of_its_failure_text(monkeypatch, tmp_path):
-    def fails(env, otp, box, tunnel):
+    def fails(env, otp, box, tunnel, fetch_otp=None):
         raise SystemExit(
             "Not ready: 192.0.2.9:3389 unreachable: nc: PC.corp (192.0.2.9) refused, "
             "via sslvpn.example"

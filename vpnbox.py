@@ -5,7 +5,8 @@
 # ///
 """Connect to the office PC through the VPN in the Lima VM.
 
-./vpnbox.py up      log in (you type the OTP), connect the VPN, open the tunnel
+./vpnbox.py up      log in (you type the OTP), connect the VPN, open the tunnel;
+                    with VPN_OTP_ITEM in .env, 1Password supplies the OTP instead
 ./vpnbox.py up OTP  the same, with the OTP filled in and submitted for you;
                     if the VPN is up but its session is dead, logs in again with the OTP
 ./vpnbox.py down    close the tunnel, disconnect the VPN
@@ -160,6 +161,41 @@ class Vpn:
 
 def _digest(otp: str) -> str:
     return hashlib.sha256(otp.encode()).hexdigest()
+
+
+def otp_from_1password(
+    item: str, spent=lambda otp: False, run=subprocess.run, sleep=time.sleep
+) -> str:
+    """Ask the 1Password CLI for the item's current code; 1Password asks for Touch ID.
+
+    A code that was already submitted is still current for up to 30 seconds, so this
+    waits for the next one rather than hand back a code that would be a failed login.
+    """
+    for _ in range(18):  # 36 s: longer than one code lives
+        try:
+            result = run(
+                ["op", "item", "get", item, "--otp"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except FileNotFoundError:
+            sys.exit(
+                "Not connected: VPN_OTP_ITEM is set but the 1Password CLI (op) is "
+                "not installed: brew install 1password-cli"
+            )
+        except subprocess.TimeoutExpired:
+            sys.exit("Not connected: 1Password did not answer within 60 s")
+        code = result.stdout.strip()
+        if result.returncode or not code.isdigit():
+            sys.exit(
+                "Not connected: 1Password gave no OTP for VPN_OTP_ITEM: "
+                + (result.stderr.strip() or "no code in its answer")
+            )
+        if not spent(code):
+            return code
+        sleep(2)
+    sys.exit("Not connected: 1Password kept giving a code that was already submitted")
 
 
 class Tunnel:
@@ -390,41 +426,47 @@ def hold_lock(path: Path = LOCK_FILE):
     return lock
 
 
-def bring_up(env: dict, otp: str, vpn, tunnel, probe=None) -> None:
+def bring_up(env: dict, otp: str, vpn, tunnel, probe=None, fetch_otp=None) -> None:
     """Connect whatever is missing until the path is Ready, or exit naming what is not.
 
-    A stale session (see CONTEXT.md) is replaced only when an OTP was given. The OTP
-    lasts 30 seconds, so one short probe decides: giving an OTP while the VPN is up
-    already says the user thinks it is broken.
+    A stale session (see CONTEXT.md) is replaced only when there is an OTP for the new
+    login: one that was given, or one fetch_otp can get. The OTP lasts 30 seconds, so
+    one short probe decides: giving an OTP while the VPN is up already says the user
+    thinks it is broken.
+
+    fetch_otp takes vpn.has_used and returns a code that was not submitted before. It
+    is called only when a login is certain, because it asks the user for Touch ID.
     """
     probe = probe or ready
 
-    def refuse_spent_otp() -> None:
-        if otp and vpn.has_used(otp):
+    def login_otp() -> str:
+        if not otp:
+            return fetch_otp(vpn.has_used) if fetch_otp else ""
+        if vpn.has_used(otp):
             sys.exit(
                 "Not connected: this OTP was already submitted once, and sending it "
                 "again would be a failed login. Send a new one."
             )
+        return otp
 
     fresh = not vpn.is_up()
     if fresh:
-        refuse_spent_otp()
-        vpn.connect(env, otp)
+        vpn.connect(env, login_otp())
     tunnel.open(env["PC_HOST"])
     verdict = probe(env, tunnel)
     if not fresh and verdict.timed_out:
         # A session can die while tun0 keeps its address; only a new login revives it.
-        if not otp:
+        if not otp and not fetch_otp:
             sys.exit(
                 f"Not ready: {verdict.reason}\n"
                 "The VPN was already up, so its session may be dead: "
                 "./vpnbox.py up <OTP> logs in again"
             )
-        refuse_spent_otp()
+        new_otp = login_otp()  # before the session is dropped, in case there is none
         print("VPN was up but the PC does not answer: reconnecting with the OTP.")
         tunnel.close()
         vpn.disconnect()
-        vpn.connect(env, otp)
+        vpn.connect(env, new_otp)
         fresh = True
         tunnel.open(env["PC_HOST"])
         verdict = probe(env, tunnel)
@@ -440,11 +482,13 @@ def bring_up(env: dict, otp: str, vpn, tunnel, probe=None) -> None:
 
 def up(otp: str = "") -> None:
     env = load_env()
+    item = env.get("VPN_OTP_ITEM")
+    fetch_otp = (lambda spent: otp_from_1password(item, spent)) if item else None
     try:
         with hold_lock():
             if vm_status() != "Running":
                 subprocess.run(["limactl", "start", VM], check=True)
-            bring_up(env, otp, Vpn(), Tunnel(LOCAL_PORT))
+            bring_up(env, otp, Vpn(), Tunnel(LOCAL_PORT), fetch_otp=fetch_otp)
     except SystemExit as stop:
         # Failure text quotes nc and openconnect, which name the hosts.
         sys.exit(mask(env, stop.code) if isinstance(stop.code, str) else stop.code)
